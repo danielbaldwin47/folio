@@ -30,6 +30,7 @@
 #include <optional>
 #include <poll.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 // GIO's headers use `signals` as a struct member, which Qt defines as a
@@ -259,7 +260,7 @@ static bool writeAll(int fd, const char *data, qint64 size) {
 // QFile::copy, it never overwrites, and the copy gets the file's permissions:
 // it's made with them, so a private file is never open to others while it's
 // copied.
-static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified = nullptr) {
+static bool copyContents(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified) {
     QFile in, out(to);
     // An open that waits would hold a pipe nobody writes to, or a file another program holds a lease on, out of Stop's reach; the lease is asked for again until it's given up.
     int source;
@@ -318,6 +319,21 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
     out.close();
     if (!ok)
         out.remove();
+    return ok;
+}
+
+// Copies a file in a thread with open files of its own. A program started
+// meanwhile is otherwise handed the copy's too, and closing one on a network
+// drive writes out all that's waiting for it first: the window, which waits
+// for the program to start, would freeze until then.
+static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified = nullptr) {
+    bool ok = false;
+    std::thread([&] {
+        // Only this thread's are closed, so none of Folio's are held open
+        // for as long as the copy takes. If it can't be done, they're shared.
+        (void)::close_range(3, ~0U, CLOSE_RANGE_UNSHARE);
+        ok = copyContents(from, to, job, modified);
+    }).join();
     return ok;
 }
 
